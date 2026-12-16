@@ -76,6 +76,8 @@ public class MainActivity extends Activity
 
     /** 자동 실행 서비스가 "이미 켜져 있는지" 확인할 때 봅니다. */
     static volatile boolean visible = false;
+    /** 스탠바이 화면이 마지막으로 가려진 때. 화면을 끈 것이 스탠바이를 보던 중이었는지 가릴 때 씁니다. */
+    static volatile long hiddenAt = 0L;
 
     static final String EXTRA_AUTO = "auto";
     static final String AUTO_HINGE = "hinge";
@@ -335,6 +337,7 @@ public class MainActivity extends Activity
     @Override
     protected void onStop() {
         visible = false;
+        hiddenAt = System.currentTimeMillis();
         started = false;
         ui.removeCallbacks(dualCheck);
         closeCover();
@@ -1224,6 +1227,7 @@ public class MainActivity extends Activity
             return "{\"hinge\":" + prefs.getBoolean(AutoLaunchService.KEY_HINGE, false)
                     + ",\"charge\":" + prefs.getBoolean(AutoLaunchService.KEY_CHARGE, false)
                     + ",\"unlocked\":" + prefs.getBoolean(AutoLaunchService.KEY_UNLOCKED, true)
+                    + ",\"relock\":" + prefs.getBoolean(AutoLaunchService.KEY_RELOCK, true)
                     + ",\"overlay\":" + Settings.canDrawOverlays(MainActivity.this)
                     + ",\"move\":" + prefs.getBoolean(KEY_CLOSE_MOVE, true)
                     + ",\"sensor\":" + (hingeSensor != null) + "}";
@@ -1254,6 +1258,12 @@ public class MainActivity extends Activity
         @JavascriptInterface
         public void setAutoUnlocked(boolean enabled) {
             prefs.edit().putBoolean(AutoLaunchService.KEY_UNLOCKED, enabled).apply();
+        }
+
+        /** 세워둔 채 다른 앱을 쓰다가 화면을 끄면 스탠바이를 다시 켤지. */
+        @JavascriptInterface
+        public void setAutoRelock(boolean enabled) {
+            prefs.edit().putBoolean(AutoLaunchService.KEY_RELOCK, enabled).apply();
         }
 
         /** 잠금 화면 위로 스스로 뜨려면 '다른 앱 위에 표시' 권한이 필요합니다. */

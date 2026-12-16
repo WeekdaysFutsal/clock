@@ -28,6 +28,8 @@ import android.os.PowerManager;
  *  - 잠금이 풀려 있을 때는 손에 들고 쓰는 것과 구분해야 하므로, 살짝 벌려(20~100도)
  *    힌지가 위로 가게 가로로 세운 채 가만히 두었을 때만 엽니다.
  *  - (선택) 잠금 상태에서 충전기를 연결하면 스탠바이를 엽니다.
+ *  - 세워둔 채 다른 앱을 쓰다가 화면을 끄면(잠그면), 잠시 뒤 화면을 다시 켜고 스탠바이를 엽니다.
+ *    스탠바이가 떠 있을 때 화면을 끈 경우에는 그대로 꺼 둡니다.
  * 화면이 꺼져 있는 동안에는 센서를 듣지 않아 배터리를 거의 쓰지 않습니다.
  * 스스로 화면을 띄우려면 '다른 앱 위에 표시' 권한이 허용되어 있어야 합니다.
  */
@@ -37,6 +39,7 @@ public class AutoLaunchService extends Service implements SensorEventListener {
     static final String KEY_HINGE = "auto_hinge";
     static final String KEY_CHARGE = "auto_charge";
     static final String KEY_UNLOCKED = "auto_unlocked";
+    static final String KEY_RELOCK = "auto_relock";
 
     private static final String CHANNEL = "auto_launch";
     private static final int NOTIFICATION_ID = 1;
@@ -51,6 +54,12 @@ public class AutoLaunchService extends Service implements SensorEventListener {
     private static final float STRICT_MOVE = 0.5f;
     private static final int STRICT_COUNT = 2;
     private static volatile boolean rearmRequested = false;
+    /** 화면이 꺼진 뒤 이만큼 기다렸다가, 아직 세워둔 채 가만히 있으면 스탠바이를 다시 엽니다. */
+    private static final long RELOCK_DELAY_MS = 1200L;
+    /** 스탠바이가 닫힌 지 이 시간 안에 화면이 꺼졌다면, 스탠바이를 보던 중에 끈 것으로 봅니다. */
+    private static final long SHOWN_RECENTLY_MS = 4000L;
+    /** 화면이 꺼지고 조금 뒤에 잠기도록 해 둔 경우를 위해, 잠길 때까지 1초 간격으로 이만큼 더 기다립니다. */
+    private static final int RELOCK_LOCK_WAIT = 6;
 
     /** 스탠바이가 '들거나 옮겨서' 닫혔을 때 부릅니다. 다시 세워두면 켜지도록 준비합니다. */
     static void rearm() {
@@ -77,6 +86,34 @@ public class AutoLaunchService extends Service implements SensorEventListener {
     private float ax, ay, az;          // 지금 중력 방향
     private float sx, sy, sz;          // 기다리기 시작할 때의 중력 방향
 
+    private PowerManager.WakeLock awake;   // 화면이 꺼진 직후 확인이 끝날 때까지만 잠깐 깨워 둡니다
+    private int relockTries = 0;
+
+    private final Runnable relock = new Runnable() {
+        @Override
+        public void run() {
+            onRelockCheck();
+        }
+    };
+
+    private final Runnable wakeIfDark = new Runnable() {
+        @Override
+        public void run() {
+            // 스탠바이 화면이 스스로 화면을 켜지 못한 경우에만 직접 깨웁니다.
+            if (power != null && !power.isInteractive()) {
+                try {
+                    @SuppressWarnings("deprecation")
+                    PowerManager.WakeLock wake = power.newWakeLock(
+                            PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                            "foldstandby:relock-wake");
+                    wake.acquire(3000L);
+                } catch (RuntimeException ignored) {
+                    // 깨우지 못하면 다음에 화면이 켜질 때 평소처럼 뜹니다.
+                }
+            }
+        }
+    };
+
     private final Runnable settle = new Runnable() {
         @Override
         public void run() {
@@ -89,10 +126,11 @@ public class AutoLaunchService extends Service implements SensorEventListener {
         public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
             if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                handler.removeCallbacks(relock);
                 armed = true;
                 listen();
             } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-                unlisten();
+                onScreenOff();
             } else if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
                 if (prefs.getBoolean(KEY_CHARGE, false) && isLocked() && !MainActivity.visible) {
                     launch(MainActivity.AUTO_CHARGE);
@@ -200,6 +238,70 @@ public class AutoLaunchService extends Service implements SensorEventListener {
         }
     }
 
+    /**
+     * 화면이 꺼졌을 때. 세워둔 채 다른 앱을 쓰다가 끈 것이라면 센서를 조금 더 들으면서
+     * 잠시 뒤 스탠바이를 다시 열지 확인합니다. 스탠바이를 보던 중에 끈 것이면 그대로 둡니다.
+     */
+    private void onScreenOff() {
+        handler.removeCallbacks(settle);
+        handler.removeCallbacks(relock);
+        waiting = false;
+        boolean shown = MainActivity.visible
+                || System.currentTimeMillis() - MainActivity.hiddenAt < SHOWN_RECENTLY_MS;
+        boolean wanted = prefs.getBoolean(KEY_HINGE, false) && prefs.getBoolean(KEY_RELOCK, true);
+        if (!wanted || shown || !listening || !inRange(angle)) {
+            unlisten();
+            return;
+        }
+        sx = ax;
+        sy = ay;
+        sz = az;
+        relockTries = 0;
+        try {
+            if (awake == null && power != null) {
+                awake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "foldstandby:relock");
+                awake.setReferenceCounted(false);
+            }
+            if (awake != null) {
+                awake.acquire(RELOCK_DELAY_MS + (RELOCK_LOCK_WAIT + 3) * 1000L);
+            }
+        } catch (RuntimeException ignored) {
+            // 깨워 두지 못해도 확인은 시도합니다.
+        }
+        handler.postDelayed(relock, RELOCK_DELAY_MS);
+    }
+
+    /** 화면이 꺼지고 잠시 뒤: 아직 세워둔 채 가만히 있으면 화면을 켜고 스탠바이를 엽니다. */
+    private void onRelockCheck() {
+        if (power != null && power.isInteractive()) {
+            return; // 그사이 화면이 다시 켜졌으면 평소 흐름에 맡깁니다.
+        }
+        boolean stand = inRange(angle) && !MainActivity.visible
+                && prefs.getBoolean(KEY_HINGE, false) && prefs.getBoolean(KEY_RELOCK, true)
+                && standingStill(MAX_MOVE, MAX_ANGLE);
+        if (!stand) {
+            unlisten();
+            return;
+        }
+        // 아직 잠기지 않았다면(끄고 몇 초 뒤에 잠기는 설정) 잠길 때까지 조금 기다립니다.
+        // 잠기기 전에 화면을 다시 켜면 휴대폰이 잠기지 않은 채로 남기 때문입니다.
+        if (!isLocked()) {
+            if (relockTries < RELOCK_LOCK_WAIT) {
+                relockTries++;
+                handler.postDelayed(relock, 1000L);
+                return;
+            }
+            if (!prefs.getBoolean(KEY_UNLOCKED, true)) {
+                unlisten();
+                return; // '잠금이 풀려 있을 때도 켜기'를 꺼 둔 경우
+            }
+        }
+        unlisten();
+        armed = false;
+        launch(MainActivity.AUTO_HINGE);
+        handler.postDelayed(wakeIfDark, 700L);
+    }
+
     private void listen() {
         if (listening || sensors == null || hingeSensor == null) {
             return;
@@ -216,6 +318,7 @@ public class AutoLaunchService extends Service implements SensorEventListener {
 
     private void unlisten() {
         handler.removeCallbacks(settle);
+        handler.removeCallbacks(relock);
         waiting = false;
         if (listening && sensors != null) {
             sensors.unregisterListener(this);
